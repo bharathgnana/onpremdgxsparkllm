@@ -1,11 +1,17 @@
 {
+  "autoCompactEnabled": true,
   "env": {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8002",
     "ANTHROPIC_AUTH_TOKEN": "local-qwen",
     "ANTHROPIC_MODEL": "qwen3-coder-30b",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen3-coder-30b",
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen3-coder-30b",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen3-coder-30b"
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen3-coder-30b",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "72",
+    "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "600000",
+    "DISABLE_TELEMETRY": "1",
+    "DISABLE_ERROR_REPORTING": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
   },
   "hooks": {
     "Stop": [

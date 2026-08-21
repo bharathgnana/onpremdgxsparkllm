@@ -58,7 +58,7 @@ for _ in $(seq 1 180); do
 done
 curl -sf --max-time 3 http://127.0.0.1:8000/health >/dev/null
 
-"${ROOT}/scripts/anthropic-vllm-proxy.py" --ensure
+"${ROOT}/scripts/anthropic-vllm-proxy.py" --ensure --restart
 systemctl --user restart glm-review-worker.service 2>/dev/null || true
 trap - EXIT
 echo "Hybrid endpoints ready: Qwen :8000, Claude proxy :8002, GLM :8001"

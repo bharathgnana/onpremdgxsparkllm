@@ -33,6 +33,43 @@ int4 download; see [docs/COLIBRI_GLM52.md](docs/COLIBRI_GLM52.md).
 `start-hybrid.sh` applies safe memory budgets, starts the proxy, waits for both
 lanes, and rolls back if Qwen cannot initialize.
 
+## Qwen memory profiles
+
+The default co-resident profile remains unchanged. Use the long-horizon
+profile when a Claude Code session needs Qwen's full native context window:
+
+| Profile | Qwen max model length | GPU memory utilization | Max sequences | GLM review |
+|---|---:|---:|---:|---|
+| Co-resident (`start-hybrid.sh`) | 65536 | 0.30 | 1 | Asynchronous worker active |
+| Long-horizon (`start-longhorizon.sh`) | 262144 | 0.70 | 4 | Deferred; jobs remain queued |
+
+These are the measured running hybrid arguments and the existing pure-Qwen
+defaults. On this 121 GiB host, `free -g` showed 23 GiB available while the
+co-resident GLM profile pinned approximately 52 GiB
+(`CUDA_EXPERT_GB=32`, `RAM_GB=20`, `PIN_GB=all`). The long-horizon transition
+stops that pin before vLLM is recreated with the larger budget.
+
+Preview the transition, then activate it:
+
+```bash
+./scripts/start-longhorizon.sh --dry-run
+./scripts/start-longhorizon.sh
+```
+
+The script prints `free -g` before the transition, after releasing GLM, and
+after vLLM starts. It accepts `LONGHORIZON_VLLM_MAX_MODEL_LEN`,
+`LONGHORIZON_VLLM_GPU_MEMORY_UTILIZATION`, and
+`LONGHORIZON_VLLM_MAX_NUM_SEQS` overrides. While this profile is active,
+`glm-review` jobs continue to queue on disk; they are serviced after restoring
+the co-resident profile:
+
+```bash
+./scripts/stop-longhorizon.sh
+```
+
+The restore command stops the high-memory vLLM instance before delegating to
+the unchanged `start-hybrid.sh`, whose rollback trap remains authoritative.
+
 ## Claude Code
 
 ```bash
@@ -43,6 +80,42 @@ This verified launcher selects `qwen3-coder-30b`, uses only
 `ANTHROPIC_AUTH_TOKEN`, and installs asynchronous GLM review hooks.
 Interactive `/init`, tool use, file creation, and a second prompt in the same
 session have been tested successfully.
+
+The launcher derives Claude's context window from vLLM's live
+`GET /v1/models` response. Resolution order is an explicit
+`VLLM_MAX_MODEL_LEN`, then the live `data[0].max_model_len`, then a documented
+65536 fallback if the server metadata cannot be read; the selected source is
+logged to stderr. The completion budget scales as one thirty-second of the
+resolved window, with a 2048 floor and `VLLM_MAX_COMPLETION_TOKENS_CAP=8192`
+by default. `VLLM_MAX_COMPLETION_TOKENS` can explicitly select a value within
+those bounds. The launcher exports both resolved values to Claude and the
+proxy, while the proxy's request clamp and retry remain the final backstop.
+
+## Handing over a long task
+
+Use the supervisor when a task must run without anyone at the Claude TUI:
+
+```bash
+CLAUDE_BRIDGE_CWD=/home/test1/demos/FuelCellConrolAI \
+  /home/test1/demos/onpremdgxsparkllm/scripts/claude-supervise.sh \
+  /home/test1/demos/FuelCellConrolAI/long-task.md \
+  /home/test1/demos/FuelCellConrolAI/.claude/supervise-logs
+```
+
+Preview the exact process-level command sequence without launching Claude by
+adding `--dry-run` before the prompt path. The supervisor starts Claude with
+`--print`, a new explicit session UUID, and the print-mode permission split
+used by `claude-bridge-exec.sh`. If the process exits non-zero, times out, or
+returns an empty final message, it resumes that UUID rather than starting the
+task cold. Retries are finite and use linear backoff. Every attempt, including
+stdout and stderr, is appended to the timestamped log named in each verdict.
+
+An HTTP 400 that mentions `max_tokens` or `max_completion_tokens` is a fatal,
+separately labelled regression and is not retried. Check the attempt log for
+the launcher's `source=` diagnostic too: a stale `VLLM_MAX_MODEL_LEN` in the
+calling shell or `.env` remains an intentional explicit override and can
+silently re-cap the lane. Auto-compact and the proxy's token clamp/retry are
+unchanged; this wrapper handles only process failure and idling.
 
 For another laptop, follow
 [docs/REMOTE_CLAUDE_QWEN.md](docs/REMOTE_CLAUDE_QWEN.md).
@@ -90,7 +163,10 @@ target, so it remains asynchronous.
 |-- deploy/systemd/                        # user services and profiles
 |-- scripts/
 |   |-- start-hybrid.sh                    # safe co-resident startup
+|   |-- start-longhorizon.sh               # full-context Qwen startup
+|   |-- stop-longhorizon.sh                # restore co-resident profile
 |   |-- claude-hybrid.sh                   # verified Claude launcher
+|   |-- claude-supervise.sh                # finite unattended resume loop
 |   |-- anthropic-vllm-proxy.py            # request normalizer
 |   `-- glm_review.py                      # async queue
 `-- docs/                                  # architecture and operations
