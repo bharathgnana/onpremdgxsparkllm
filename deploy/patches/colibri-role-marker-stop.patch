@@ -1,0 +1,207 @@
+diff --git a/c/openai_server.py b/c/openai_server.py
+index 6b8632d..d2d7c6b 100644
+--- a/c/openai_server.py
++++ b/c/openai_server.py
+@@ -233,6 +233,34 @@ _PARTIAL_END_RE = re.compile(r"<(?:/(?:t(?:o(?:o(?:l(?:_(?:c(?:a(?:l)?)?)?)?)?)?
+ # <arg_key>K</arg_key><arg_value> structure. Default OFF (never rewrites well-formed output).
+ _SALVAGE = os.environ.get("COLI_TOOL_SALVAGE", "0") == "1"
+ 
++# Role markers end the assistant turn. The engine stops only on <|endoftext|> in serve mode
++# (#401: role markers as hard stops cut generation when int4 argmax noise picks a stop id
++# over '<' while opening a <tool_call>), so the boundary is the gateway's to enforce --
++# otherwise a marker is detokenized into the reply and generation runs on past the turn.
++ROLE_MARKERS = ("<|user|>", "<|assistant|>", "<|system|>", "<|observation|>", "<|endoftext|>")
++ROLE_HOLD = max(len(m) for m in ROLE_MARKERS) - 1
++
++
++def role_cut(text):
++    """Offset of the earliest role marker in text, or -1 if the turn is still open."""
++    found = -1
++    for marker in ROLE_MARKERS:
++        at = text.find(marker)
++        if at >= 0 and (found < 0 or at < found):
++            found = at
++    return found
++
++
++def role_hold(text):
++    """How many trailing chars could still grow into a role marker split across chunks.
++
++    Zero for ordinary prose (every marker starts "<|"), so streaming stays token-by-token."""
++    for n in range(min(ROLE_HOLD, len(text)), 0, -1):
++        tail = text[-n:]
++        if any(marker.startswith(tail) for marker in ROLE_MARKERS):
++            return n
++    return 0
++
+ 
+ def _tool_param_order(tools):
+     """name -> ordered param names (required first) from the request schema, for de-mangling."""
+@@ -312,6 +340,9 @@ def _unclosed_tail(reply, tools):
+ def parse_tool_calls(reply, tools=None):
+     """Return (content, tool_calls). Strict GLM parse; optional de-mangler (COLI_TOOL_SALVAGE=1)
+     rescues malformed int4 output by mapping a lone payload onto the tool's primary parameter."""
++    cut = role_cut(reply)
++    if cut >= 0:
++        reply = reply[:cut]
+     param_order = _tool_param_order(tools)
+     param_types = _tool_param_types(tools)
+     calls, salvaged = [], []
+@@ -1252,6 +1283,9 @@ class APIHandler(BaseHTTPRequestHandler):
+                     prompt, maximum, temperature, top_p, output.append, cache_slot,
+                     self.client_disconnected, grammar=grammar)
+                 text = "".join(output)
++                ended = role_cut(text)
++                if ended >= 0:
++                    text = text[:ended]
+                 length_finish = "length" if stats["length_limited"] else "stop"
+                 if chat and tools:
+                     content, calls = parse_tool_calls(text, tools)
+@@ -1334,31 +1368,38 @@ class APIHandler(BaseHTTPRequestHandler):
+                 # Suppress tool-call markers from the streamed content and parse the authoritative
+                 # calls from the FULL reply after generation. Hold back a marker-length tail so a
+                 # <tool_call> split across engine chunks is still caught.
+-                sp = {"buf": "", "tool": False}
++                sp = {"buf": "", "tool": False, "done": False}
+                 hold = len(BOX_START) - 1
+                 raw = []
+                 def emit_tools(chunk):
+                     raw.append(chunk)
+                     if dbg_echo:
+                         sys.stderr.write(chunk); sys.stderr.flush()
+-                    if sp["tool"]:
++                    if sp["tool"] or sp["done"]:
+                         return
+                     sp["buf"] += chunk
+                     cut = sp["buf"].find(BOX_START)
++                    ended = role_cut(sp["buf"])
++                    if ended >= 0 and (cut < 0 or ended < cut):
++                        if ended:                       # role marker before any call: turn over
++                            emit(sp["buf"][:ended])
++                        sp["buf"] = ""
++                        sp["done"] = True
++                        return
+                     if cut >= 0:
+                         if cut:
+                             emit(sp["buf"][:cut])
+                         sp["buf"] = ""
+                         sp["tool"] = True
+                         return
+-                    flush = max(0, len(sp["buf"]) - hold)
++                    flush = max(0, len(sp["buf"]) - max(hold, role_hold(sp["buf"])))
+                     if flush:
+                         emit(sp["buf"][:flush])
+                         sp["buf"] = sp["buf"][flush:]
+                 stats = self.server.engine.generate(
+                     prompt, maximum, temperature, top_p, emit_tools, cache_slot,
+-                    lambda: not connected, grammar=grammar)
+-                if not sp["tool"] and sp["buf"]:
++                    lambda: not connected or sp["done"], grammar=grammar)
++                if not sp["tool"] and not sp["done"] and sp["buf"]:
+                     emit(sp["buf"])                     # no tool call happened: flush held tail
+                 _content, calls = parse_tool_calls("".join(raw), tools)
+                 for i, tc in enumerate(calls):
+@@ -1368,13 +1409,29 @@ class APIHandler(BaseHTTPRequestHandler):
+                             "logprobs": None, "finish_reason": None}])
+                 finish = "tool_calls" if calls else ("length" if stats["length_limited"] else "stop")
+             else:
++                sp = {"buf": "", "done": False}
+                 def emit_plain(chunk):
+                     if dbg_echo:
+                         sys.stderr.write(chunk); sys.stderr.flush()
+-                    emit(chunk)
++                    if sp["done"]:
++                        return
++                    sp["buf"] += chunk
++                    ended = role_cut(sp["buf"])
++                    if ended >= 0:                      # role marker: the assistant turn ended
++                        if ended:
++                            emit(sp["buf"][:ended])
++                        sp["buf"] = ""
++                        sp["done"] = True
++                        return
++                    flush = max(0, len(sp["buf"]) - role_hold(sp["buf"]))
++                    if flush:
++                        emit(sp["buf"][:flush])
++                        sp["buf"] = sp["buf"][flush:]
+                 stats = self.server.engine.generate(
+                     prompt, maximum, temperature, top_p, emit_plain, cache_slot,
+-                    lambda: not connected, grammar=grammar)
++                    lambda: not connected or sp["done"], grammar=grammar)
++                if not sp["done"] and sp["buf"]:
++                    emit(sp["buf"])
+                 finish = "length" if stats["length_limited"] else "stop"
+             ka_stop.set()                          # generation done: stop the keepalive pump
+             ka_thread.join(timeout=2)
+@@ -1480,6 +1537,9 @@ class APIHandler(BaseHTTPRequestHandler):
+         def blocks_and_stop(text, stats):
+             """Split a finished reply into Anthropic content blocks + stop_reason."""
+             calls = []
++            ended = role_cut(text)
++            if ended >= 0:
++                text = text[:ended]
+             if tools:
+                 text, calls = parse_tool_calls(text, tools)
+             content = []
+@@ -1559,38 +1619,45 @@ class APIHandler(BaseHTTPRequestHandler):
+             ka_thread.start()
+ 
+             raw = []
+-            state = {"buf": "", "in_tool": False}
++            state = {"buf": "", "in_tool": False, "done": False}
+             hold = len(BOX_START) - 1
+ 
++            def send_delta(text):
++                send_event("content_block_delta", {"type": "content_block_delta", "index": 0,
++                    "delta": {"type": "text_delta", "text": text}})
++
+             def on_text(chunk):
+                 raw.append(chunk)
+-                if not tools:
+-                    send_event("content_block_delta", {"type": "content_block_delta", "index": 0,
+-                        "delta": {"type": "text_delta", "text": chunk}})
+-                    return
+-                if state["in_tool"]:
++                if state["done"] or state["in_tool"]:
+                     return                       # tool markers never reach the client as text
+                 state["buf"] += chunk
+-                cut = state["buf"].find(BOX_START)
++                cut = state["buf"].find(BOX_START) if tools else -1
++                ended = role_cut(state["buf"])
++                if ended >= 0 and (cut < 0 or ended < cut):
++                    if ended:                    # role marker: the assistant turn ended here
++                        send_delta(state["buf"][:ended])
++                    state["buf"] = ""
++                    state["done"] = True
++                    return
+                 if cut >= 0:
+                     if cut:
+-                        send_event("content_block_delta", {"type": "content_block_delta", "index": 0,
+-                            "delta": {"type": "text_delta", "text": state["buf"][:cut]}})
++                        send_delta(state["buf"][:cut])
+                     state["buf"] = ""
+                     state["in_tool"] = True
+                     return
+-                flush = max(0, len(state["buf"]) - hold)
++                keep = role_hold(state["buf"])
++                if tools:
++                    keep = max(keep, hold)
++                flush = max(0, len(state["buf"]) - keep)
+                 if flush:
+-                    send_event("content_block_delta", {"type": "content_block_delta", "index": 0,
+-                        "delta": {"type": "text_delta", "text": state["buf"][:flush]}})
++                    send_delta(state["buf"][:flush])
+                     state["buf"] = state["buf"][flush:]
+ 
+             stats = self.server.engine.generate(
+                 prompt, maximum, temperature, top_p, on_text, cache_slot,
+-                lambda: not connected[0], grammar=grammar)
+-            if tools and not state["in_tool"] and state["buf"]:
+-                send_event("content_block_delta", {"type": "content_block_delta", "index": 0,
+-                    "delta": {"type": "text_delta", "text": state["buf"]}})
++                lambda: not connected[0] or state["done"], grammar=grammar)
++            if not state["in_tool"] and not state["done"] and state["buf"]:
++                send_delta(state["buf"])
+             ka_stop.set()
+             ka_thread.join(timeout=2)
+             send_event("content_block_stop", {"type": "content_block_stop", "index": 0})
